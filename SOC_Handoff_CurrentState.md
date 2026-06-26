@@ -63,7 +63,12 @@ Two ingestion tracks feed one SIEM:
 
 ## 4. What is built and validated
 
-### Track B — collector pipeline (receiving end DONE)
+### Track B — collector pipeline (receiving end DONE; BLOCKED on network routing)
+
+**Status: Azure side fully built and proven. Blocked on Crown Castle routing
+ticket (pending) — no network logs arriving yet.**
+
+Built and validated:
 - AMA installed on `SOH-LogCollector-VM0` and validated (Heartbeat + Perf flowing).
 - Dedicated DCR `soh-logcollector-dcr` created and associated **to the correct VM**
   (an earlier misassociation to `soh-dev-vm01` was the root cause of an initial
@@ -73,8 +78,32 @@ Two ingestion tracks feed one SIEM:
 - End-to-end receiving pipeline **proven** via loopback test
   (`TRACKB-TEST-MESSAGE-001` confirmed in the `Syslog` table).
 - NSG inbound rule `Allow-SyslogUDP-514-Inbound` (priority 1011): Allow / UDP /
-  src port `*` / dest `172.19.0.4` / dest port `514`. Source scoping pending
-  device IPs (see open items).
+  src port `*` / dest `172.19.0.4` / dest port `514`. **Reverted to scoped Source
+  (device IPs)** after a temporary Any-source diagnostic — do not leave on Any.
+
+**Current blocker (diagnosed):**
+- Meraki is configured and forwarding to `172.19.0.4:514`, but `tcpdump -n -i any
+  udp port 514` on the collector shows **0 packets captured** — traffic is not
+  reaching the Azure vnet at all.
+- Collector, listener, AMA, DCR, and NSG are all ruled out (loopback proved the
+  receiving chain; 0 packets at the NIC means the break is upstream of Azure).
+- Root cause: the **Versa SD-WAN route between on-prem and the `172.19.x` vnet is
+  not yet established** — Crown Castle routing **ticket is filed and pending**.
+- Note: 0 packets (not "packets from a translated IP") also rules out NAT/source-
+  scoping as the current issue — it is genuinely a routing/reachability gap.
+
+**Unblock test sequence (run when Crown Castle ticket completes):**
+1. **Ping** `172.19.0.4` from the Meraki dashboard tools (network engineer).
+   Success = route now exists. *(Not yet tested — network engineer unavailable.)*
+2. **tcpdump** on the VM: `sudo timeout 180 tcpdump -n -i any udp port 514`.
+   Packets arriving = UDP 514 traversing the fabric.
+3. **Syslog query** (see KQL reference §2): a new `HostName` ≠ `SOH-LogCollector-VM0`
+   confirms end-to-end ingestion into Sentinel.
+4. Read the **actual source IP** off the arriving logs and tighten the NSG to it.
+
+**Caveat:** a successful ping (ICMP) does not guarantee UDP 514 flows — Versa may
+route ICMP but block UDP 514 by policy. If ping works but tcpdump stays at 0,
+that is a Versa firewall-policy item to raise with Crown Castle, not an Azure fix.
 
 ### Track A — cloud connectors (data layer essentially complete)
 **11 connectors connected.** Confirmed flowing in `Sentinel-LAW`:
@@ -122,10 +151,11 @@ blockers to *effective detection* or are security exposures.
    facility `user`, meaning the DCR collects more than the originally planned
    `local0–local7`. Fine functionally; revisit for cost once real device volume
    is visible.
-6. **Versa NAT behavior unknown.** It is not yet confirmed whether Versa NATs
-   syslog traffic into Azure. This determines the correct NSG **source** value
-   (original device IPs vs. translated Versa edge IP). Use KQL §2 to read the
-   actual observed source once traffic arrives, then tighten the NSG.
+6. **Versa NAT behavior unknown (deferred).** Not yet confirmed whether Versa
+   NATs syslog into Azure. *Current 0-packets finding rules NAT out as the present
+   blocker* (NAT would still show packets, just from a translated IP). Resolve
+   once routing is live: read the observed source IP off arriving `Syslog` rows
+   (KQL §2) and tighten the NSG source to match.
 7. **Azure Activity not yet confirmed in data.** Connector is green but data was
    still propagating at handoff. Verify `AzureActivity` returns rows.
 
@@ -148,18 +178,27 @@ blockers to *effective detection* or are security exposures.
 
 ## 6. Open items (immediate, to finish Track B)
 
-- [ ] Get **source IPs / CIDRs** of forwarding devices from network engineer
-      (request already drafted).
-- [ ] Confirm **routing**: on-prem devices can reach `172.19.0.4` over Versa
-      (Crown Castle ticket if not already in place).
-- [ ] Confirm **NAT vs. no-NAT** at the Versa Azure edge.
-- [ ] Set NSG **source** to the confirmed device IPs/CIDRs (currently pending).
-- [ ] Configure **Meraki** syslog server first (`172.19.0.4:514/UDP`, roles:
-      Security events, Appliance event log, Flows) — easiest source to prove.
-- [ ] Verify a **new HostName** appears in `Syslog` (KQL §2). That confirms
-      end-to-end network ingestion.
-- [ ] Then add **Cisco** (`logging host 172.19.0.4 transport udp port 514`) and
-      **Versa** sources.
+**Track B is blocked on the Crown Castle routing ticket. The items below are
+sequenced around that dependency.**
+
+Done:
+- [x] NSG rule created (`Allow-SyslogUDP-514-Inbound`) and **reverted to scoped
+      Source** (device IPs) after Any-source diagnostic.
+- [x] **Meraki** configured to forward to `172.19.0.4:514/UDP`.
+- [x] Collector receiving chain proven (loopback test).
+
+Blocked on Crown Castle (routing ticket pending):
+- [ ] **Versa route** on-prem ↔ `172.19.x` established (the actual blocker).
+- [ ] **Ping** `172.19.0.4` from Meraki tools — *network engineer to run; currently
+      unavailable.* Use this as the signal that routing went live.
+- [ ] After routing: `tcpdump` shows UDP 514 arriving → new `HostName` in `Syslog`.
+
+Still to confirm / pending input:
+- [ ] **Source IPs / CIDRs** confirmed by network engineer (request drafted).
+- [ ] **NAT vs. no-NAT** at the Versa edge — resolve empirically by reading the
+      observed source IP off arriving `Syslog` rows, then tighten the NSG.
+- [ ] Add **Cisco** (`logging host 172.19.0.4 transport udp port 514`) and
+      **Versa** sources once Meraki is proven.
 
 ---
 
@@ -189,7 +228,7 @@ blockers to *effective detection* or are security exposures.
 ## 8. Success criteria (from project charter)
 
 - [x] Sentinel receiving Microsoft cloud telemetry (Defender / Entra / M365 / Azure)
-- [ ] Sentinel receiving Cisco Meraki / network syslog *(receiving end ready; routing pending)*
+- [ ] Sentinel receiving Cisco Meraki / network syslog *(receiving end built & proven; BLOCKED on Crown Castle routing ticket)*
 - [x] Defender XDR integrated
 - [ ] Internal IT can investigate incidents in Sentinel *(possible now; detections pending A5)*
 - [ ] Automated response operational
